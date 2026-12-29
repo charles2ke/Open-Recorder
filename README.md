@@ -52,7 +52,8 @@ run for every pull request and push in `.github/workflows/playwright.yml`.
 Install the exact dependency versions from `package-lock.json` with `npm ci`. Run
 `npm run lint` for JavaScript static checks and `npm test` for the Playwright suite. CI also
 runs `npm audit --audit-level=high`. Dependabot checks npm packages and GitHub Actions weekly;
-CodeQL scans JavaScript/TypeScript for code vulnerabilities.
+CodeQL default setup scans JavaScript/TypeScript on default-branch pushes and pull requests
+from the repository (not forks), and on a weekly schedule when the repository is active.
 
 ## Operational readiness
 
