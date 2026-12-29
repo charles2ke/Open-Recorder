@@ -17,7 +17,9 @@ Speak into your microphone and watch your words get transcribed live in the brow
 - Exports: `.txt` and Markdown (optionally with `[mm:ss]` timestamps), `.srt` subtitles for each recording, and
   **Print / PDF** through the browser's print dialog
 - Backup and restore: **Back up (.json)** saves all notes, optionally with audio; **Import…** brings them back without
-  duplicating notes. Backups with more than about 300 MB of audio are split into several files. Exported and other Markdown files can be imported too, as text without audio or clickable timestamps
+  duplicating notes. New backup files target about 100 MB each; existing backup files up to 400 MB can still be imported.
+  Audio clips too large to fit are left out and reported. Exported and other Markdown files can be imported too, as text
+  without audio or clickable timestamps
 - Transcribe existing audio and video files, in any format your browser can decode
 - Optional on-device transcription with Whisper, which also works in Firefox (see [below](#on-device-transcription))
 - Optional summary with key points and action items. It picks sentences from the note with simple rules (no AI), is not

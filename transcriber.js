@@ -64,13 +64,24 @@
       for (let i = frame * FRAME; i < (frame + 1) * FRAME; i++) sum += samples[i] * samples[i];
       levels.push(Math.sqrt(sum / FRAME));
     }
-    const threshold = levels.reduce(function (max, level) { return Math.max(max, level); }, 0) * 0.15;
+    if (!levels.length) return { start: start, end: end };
+    const maximum = levels.reduce(function (max, level) { return Math.max(max, level); }, 0);
+    if (!maximum) return { start: start, end: end };
+    const sorted = levels.slice().sort(function (a, b) { return a - b; });
+    const floor = sorted[Math.floor((sorted.length - 1) * 0.2)];
+    const peak = sorted[Math.floor((sorted.length - 1) * 0.95)] || maximum;
+    // A loud transient must not set the threshold: estimate speech above the quieter frame floor.
+    const threshold = floor >= maximum * 0.5
+      ? maximum * 0.15
+      : Math.max(floor * 3, peak * 0.15);
     if (!threshold) return { start: start, end: end };
     const audible = function (level) { return level >= threshold; };
+    const firstAudible = levels.findIndex(audible);
+    if (firstAudible < 0) return { start: start, end: end };
     const lastAudible = levels.length - 1 - levels.slice().reverse().findIndex(audible);
     return {
-      start: Math.max(start, (first + levels.findIndex(audible)) * FRAME / SAMPLE_RATE),
-      end: (first + lastAudible + 1) * FRAME / SAMPLE_RATE,
+      start: Math.max(start, (first + firstAudible) * FRAME / SAMPLE_RATE),
+      end: Math.min(end, (first + lastAudible + 1) * FRAME / SAMPLE_RATE),
     };
   }
 

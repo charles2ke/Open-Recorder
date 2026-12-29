@@ -311,7 +311,12 @@
   function markdownToNotes(markdown, filename) {
     const source = String(markdown || '').replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
     const header = /(^|\n---\n\n)# (.*)\n\n_[^\n]*\d words?(?=[ _])[^\n]*_\n(?:<!-- open-recorder (\{.*\}) -->\n)?\n/g;
-    const found = Array.from(source.matchAll(header));
+    const markedHeader = /(^|\n---\n\n)# (.*)\n\n_[^\n]*\d words?(?=[ _])[^\n]*_\n<!-- open-recorder (\{.*\}) -->\n\n/g;
+    let found = Array.from(source.matchAll(markedHeader));
+    // Once a marked export is identified, marked headers are the note boundaries.
+    // This avoids treating an embedded legacy heading in a note as another note.
+    if (!found.length || found[0].index !== 0) found = [];
+    if (!found.length) found = Array.from(source.matchAll(header));
     if (!found.length || found[0].index !== 0) {
       const text = source.trim();
       if (!text) return [];

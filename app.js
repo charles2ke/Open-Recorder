@@ -78,7 +78,7 @@
   // Audio recorded in this tab that has not been written to IndexedDB (yet).
   const sessionBlobs = new Map();
   const pendingAudioByNote = new Map();
-  // Ids of imported clips whose audio could not be stored.
+  // Ids of clips whose audio could not be stored.
   const unrestored = new Set();
   const notes = new Map(store.loadNotes().map(function (note) { return [note.id, note]; }));
   let currentId = null;
@@ -96,6 +96,7 @@
   const players = new Map();
   // Ids of clips waiting for, or in, on-device transcription.
   const transcribing = new Set();
+  let backingUp = false;
   // The text the open summary was made from.
   let summarized = null;
   // The search match opened last, so clicking its note again moves on to the next one: { id, query, index }.
@@ -328,7 +329,7 @@
     searchEmptyEl.hidden = !searching || !all.length || list.length > 0;
     searchInput.hidden = !all.length;
     exportAllBtn.disabled = all.length === 0;
-    backupBtn.disabled = all.length === 0;
+    backupBtn.disabled = backingUp || all.length === 0;
     notesListEl.replaceChildren(...list.map(function (note) {
       const item = document.createElement('li');
       const button = document.createElement('button');
@@ -976,8 +977,12 @@
     sessionBlobs.set(id, blob);
     return store.putClip(id, blob).then(function () {
       sessionBlobs.delete(id);
+      unrestored.delete(id);
+      renderAll();
       return true;
     }, function () {
+      unrestored.add(id);
+      renderAll();
       showToast('Audio couldn’t be stored in this browser. Download it before leaving the page.');
       return false;
     });
@@ -1063,8 +1068,10 @@
     clips.forEach(function (clip) {
       if (keep.has(clip.id)) return;
       sessionBlobs.delete(clip.id);
+      unrestored.delete(clip.id);
       store.deleteClip(clip.id).catch(function () {});
     });
+    renderAll();
   }
 
   function deleteClip(noteId, clipId) {
@@ -1128,16 +1135,21 @@
   // remove it as unused. `textOnly` is for Markdown, which has no timestamps.
   async function importNotes(incoming, audio, textOnly) {
     const stored = new Set(await store.listClipIds().catch(function () { return []; }));
-    const counts = { added: 0, updated: 0, skipped: 0 };
+    const counts = { added: 0, updated: 0, skipped: 0, busy: 0 };
     let firstAdded = null;
     let failed = false;
     let audioFailed = false;
+    let audioUnreadable = false;
     for (const note of incoming) {
       const mine = notes.get(note.id);
       note.clips = note.clips.filter(function (clip) { return audio.has(clip.id) || stored.has(clip.id); });
       if (isEmpty(note)) continue;
       const known = mine && !isEmpty(mine);
-      if (known ? isBusy(note.id) : /^md-/.test(note.id) && hasSameContent(note)) {
+      if (known && isBusy(note.id)) {
+        counts.busy++;
+        continue;
+      }
+      if (!known && /^md-/.test(note.id) && hasSameContent(note)) {
         counts.skipped++;
         continue;
       }
@@ -1147,7 +1159,9 @@
           return !mine.clips.some(function (other) { return other.id === clip.id; });
         });
         const lost = note.clips.some(function (clip) { return audio.has(clip.id) && !stored.has(clip.id); });
-        if (!newer && !missing.length && !lost) {
+        const recoverSegments = !textOnly && note.updatedAt === mine.updatedAt && note.text === mine.text &&
+          !mine.segments.length && note.segments.length;
+        if (!newer && !missing.length && !lost && !recoverSegments) {
           counts.skipped++;
           continue;
         }
@@ -1155,7 +1169,9 @@
           // Markdown has no timestamps to restore, so keep the ones that still fit.
           if (textOnly) note.segments = T.shiftSegments(mine.segments, mine.text, note.text);
         } else {
+          const segments = note.segments;
           Object.assign(note, mine);
+          if (recoverSegments) note.segments = segments;
         }
         note.clips = mine.clips.concat(missing);
         counts.updated++;
@@ -1169,26 +1185,42 @@
       if (note.id === currentId) renderNote();
       for (const clip of note.clips) {
         if (!audio.has(clip.id) || stored.has(clip.id)) continue;
-        if (await storeAudio(clip.id, audio.get(clip.id))) {
-          // The clip may be shown as unavailable.
-          if (note.id === currentId) renderedClipsKey = '';
-        } else {
+        let blob;
+        try {
+          blob = await audio.get(clip.id);
+        } catch (e) {
+          audioUnreadable = true;
+          continue;
+        }
+        const saved = await storeAudio(clip.id, blob);
+        // The clip may be shown as unavailable even when its audio is only in memory.
+        if (note.id === currentId) {
+          renderedClipsKey = '';
+          renderClips();
+        }
+        if (!saved) {
           audioFailed = true;
-          unrestored.add(clip.id);
+        } else {
+          stored.add(clip.id);
         }
       }
     }
     if (firstAdded && !session && isEmpty(currentNote())) selectNote(firstAdded);
     renderAll();
     if (failed) {
-      showToast('This browser is out of storage, so not every imported note could be saved.');
+      let message = 'This browser is out of storage, so not every imported note could be saved.';
+      if (counts.busy) message += ' ' + T.pluralize(counts.busy, 'note') + ' busy. Retry after recording or transcription finishes.';
+      if (audioUnreadable) message += ' Some audio could not be read. Try importing the backup again.';
+      showToast(message);
       return;
     }
     const parts = [T.pluralize(counts.added, 'note') + ' imported'];
     if (counts.updated) parts.push(counts.updated + ' updated');
     if (counts.skipped) parts.push(counts.skipped + ' already here');
     let message = parts.join(', ') + '.';
+    if (counts.busy) message += ' ' + T.pluralize(counts.busy, 'note') + ' busy. Retry after recording or transcription finishes.';
     if (audioFailed) message += ' Not all audio could be stored. Download it before leaving the page.';
+    if (audioUnreadable) message += ' Some audio could not be read. Try importing the backup again.';
     showToast(message);
   }
 
@@ -1212,7 +1244,8 @@
     if (/\.json$/i.test(file.name)) {
       let data;
       try {
-        data = backup.parse(await file.text());
+        if (file.size > backup.maxImportFileSize) throw new Error('Backup is too large');
+        data = backup.parseIncrementally(await file.text());
       } catch (e) {
         showToast('“' + file.name + '” isn’t a backup this version of Recorder can read.');
         return;
@@ -1356,14 +1389,45 @@
 
   // Where the selection was before an edit. Repeated text alone doesn't show which copy was edited.
   let selectionBeforeInput;
+  let editorHistory = null;
+  function editorSnapshot(note) {
+    return { text: note.text, segments: note.segments.map(function (segment) { return Object.assign({}, segment); }) };
+  }
+
+  function prepareEditorHistory(note) {
+    const snapshot = editorSnapshot(note);
+    const current = editorHistory && editorHistory.states[editorHistory.index];
+    if (!editorHistory || editorHistory.id !== note.id || !current || current.text !== snapshot.text ||
+        JSON.stringify(current.segments) !== JSON.stringify(snapshot.segments)) {
+      editorHistory = { id: note.id, states: [snapshot], index: 0 };
+    }
+  }
+
   editorEl.addEventListener('beforeinput', function () { selectionBeforeInput = editorEl.selectionStart; });
 
-  editorEl.addEventListener('input', function () {
+  editorEl.addEventListener('input', function (event) {
     const note = currentNote();
-    setText(note, editorEl.value, Math.min(selectionBeforeInput, editorEl.selectionStart));
+    prepareEditorHistory(note);
+    const direction = event.inputType === 'historyUndo' ? -1 : event.inputType === 'historyRedo' ? 1 : 0;
+    let index = editorHistory.index + direction;
+    while (direction && index >= 0 && index < editorHistory.states.length &&
+        editorHistory.states[index].text !== editorEl.value) index += direction;
+    if (direction && index >= 0 && index < editorHistory.states.length) {
+      editorHistory.index = index;
+      const snapshot = editorHistory.states[index];
+      note.text = snapshot.text;
+      note.segments = snapshot.segments.map(function (segment) { return Object.assign({}, segment); });
+    } else {
+      setText(note, editorEl.value, Math.min(selectionBeforeInput, editorEl.selectionStart));
+      editorHistory.states.splice(editorHistory.index + 1);
+      editorHistory.states.push(editorSnapshot(note));
+      if (editorHistory.states.length > 200) editorHistory.states.shift();
+      editorHistory.index = editorHistory.states.length - 1;
+    }
     selectionBeforeInput = undefined;
     touch(note);
     renderNote();
+    renderClips();
     refreshNoteInList(note);
   });
 
@@ -1494,7 +1558,8 @@
 
   backupBtn.addEventListener('click', function () {
     const list = savedNotes();
-    if (!list.length) return;
+    if (!list.length || backingUp) return;
+    backingUp = true;
     backupBtn.disabled = true;
     backup.create(list, settings.backupAudio ? loadClip : null).then(function (result) {
       const name = 'recorder-backup-' + fileStamp();
@@ -1510,7 +1575,10 @@
       if (messages.length) showToast(messages.join(' '));
     }).catch(function () {
       showToast('The backup couldn’t be made. Try again without audio.');
-    }).then(renderNotesList);
+    }).then(function () {
+      backingUp = false;
+      renderNotesList();
+    });
   });
 
   importBtn.addEventListener('click', function () { importFileInput.click(); });
@@ -1575,9 +1643,9 @@
     printViewEl.replaceChildren(title, details, text);
   });
 
-  // Audio is only saved when a recording stops, so warn before leaving mid-recording.
+  // Warn while recorded audio is being finalized or exists only in memory.
   window.addEventListener('beforeunload', function (event) {
-    if (!session || !session.audio) return;
+    if (!(session && session.audio) && !pendingAudioByNote.size && !sessionBlobs.size) return;
     event.preventDefault();
     event.returnValue = '';
   });

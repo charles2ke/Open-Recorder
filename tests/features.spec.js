@@ -429,6 +429,108 @@ test('splits backups that would be too large to import again', async ({ page }) 
   await importParts([1, 0]);
 });
 
+test('snapshots backup notes and clips before asynchronous audio reads', async ({ page }) => {
+  await page.goto('/');
+  const result = await page.evaluate(async () => {
+    const note = { id: 'n', text: 'Before', createdAt: 1, updatedAt: 1, duration: 0,
+      segments: [], clips: [{ id: 'one', mimeType: 'audio/wav' }, { id: 'two', mimeType: 'audio/wav' }] };
+    let startRead;
+    let finishRead;
+    const started = new Promise((resolve) => { startRead = resolve; });
+    const held = new Promise((resolve) => { finishRead = resolve; });
+    const backup = window.RecorderBackup.create([note], async (id) => {
+      if (id === 'one') {
+        startRead(id);
+        await held;
+      }
+      return new Blob([id], { type: 'audio/wav' });
+    });
+    const firstClip = await started;
+    note.text = 'After';
+    note.clips.splice(0, 1);
+    finishRead();
+    const file = (await backup).files[0];
+    return { firstClip, data: JSON.parse(await file.text()) };
+  });
+  expect(result.firstClip).toBe('one');
+  expect(result.data.notes[0].text).toBe('Before');
+  expect(result.data.notes[0].clips.map((clip) => clip.id)).toEqual(['one', 'two']);
+  expect(Object.keys(result.data.audio)).toEqual(['one', 'two']);
+});
+
+test('decodes backup audio lazily in chunks and enforces the compatible file limit', async ({ page }) => {
+  await page.goto('/');
+  const result = await page.evaluate(async () => {
+    const type = 'audio/wav';
+    const encoded = 'AQID'.repeat(262144) + '\nBAUG';
+    const text = JSON.stringify({
+      format: 'open-recorder-backup', version: 1,
+      notes: [{ id: 'n', text: 'Talk', clips: [{ id: 'c', mimeType: type }] }],
+      audio: { c: { type, data: encoded } },
+    });
+    const maxImportFileSize = window.RecorderBackup.maxImportFileSize;
+    window.RecorderBackup.maxImportFileSize = text.length;
+    const parsed = window.RecorderBackup.parseIncrementally(text);
+    const audio = await parsed.audio.get('c');
+    const lastBytes = Array.from(new Uint8Array(await audio.slice(-3).arrayBuffer()));
+    let tooLarge = false;
+    try {
+      window.RecorderBackup.parseIncrementally(text + ' ');
+    } catch (error) {
+      tooLarge = error.message === 'Backup is too large';
+    }
+    window.RecorderBackup.maxImportFileSize = maxImportFileSize;
+    return {
+      notes: parsed.notes.length,
+      hasAudio: parsed.audio.has('c'),
+      audioType: audio.type,
+      audioSize: audio.size,
+      lastBytes: lastBytes,
+      tooLarge,
+      maxImportFileSize,
+    };
+  });
+  expect(result).toMatchObject({
+    notes: 1,
+    hasAudio: true,
+    audioType: 'audio/wav',
+    audioSize: 786435,
+    lastBytes: [4, 5, 6],
+    tooLarge: true,
+    maxImportFileSize: 400e6,
+  });
+});
+
+test('stores each restored clip before decoding the next', async ({ page }) => {
+  await page.goto('/');
+  await page.evaluate(() => {
+    window.__decodedClips = [];
+    const parse = window.RecorderBackup.parseIncrementally;
+    window.RecorderBackup.parseIncrementally = (text) => {
+      const result = parse(text);
+      const get = result.audio.get;
+      result.audio.get = (id) => { window.__decodedClips.push(id); return get(id); };
+      return result;
+    };
+    const put = window.RecorderStorage.putClip;
+    window.RecorderStorage.putClip = (id, blob) => id === 'one'
+      ? new Promise((resolve) => { window.__releaseAudio = () => resolve(put(id, blob)); })
+      : put(id, blob);
+  });
+  const clip = (id) => ({ id, mimeType: 'audio/wav', duration: 1000 });
+  const audio = { type: 'audio/wav', data: makeWav(1).toString('base64') };
+  await importFile(page, 'backup.json', JSON.stringify({
+    format: 'open-recorder-backup', version: 1,
+    notes: [{ id: 'n', text: 'Talk', clips: [clip('one'), clip('two')] }],
+    audio: { one: audio, two: audio },
+  }));
+  await expect.poll(() => page.evaluate(() => Boolean(window.__releaseAudio))).toBe(true);
+  expect(await page.evaluate(() => window.__decodedClips)).toEqual(['one']);
+  await page.evaluate(() => window.__releaseAudio());
+  await expect(page.locator('#toast-message')).toContainText('1 note imported');
+  expect(await page.evaluate(() => window.__decodedClips)).toEqual(['one', 'two']);
+});
+
 test('an imported note with an impossible date does not break the list', async ({ page }) => {
   await page.goto('/');
   await page.fill('#editor', 'Good note');
@@ -553,6 +655,29 @@ test('cancelling covers audio being prepared and waiting requests', async ({ pag
   expect(outcome).toEqual({ stages: ['cancelled', 'cancelled'], started: false, next: 2 });
 });
 
+test('a loud transient does not trim away quieter speech', async ({ page }) => {
+  await page.addInitScript(() => {
+    window.Worker = class {
+      postMessage() {
+        setTimeout(() => this.onmessage({ data: { type: 'result', chunks: [
+          { timestamp: [0, 5], text: ' Quiet speech.' },
+        ] } }), 0);
+      }
+      terminate() {}
+    };
+  });
+  await page.goto('/');
+  const result = await page.evaluate(async () => {
+    const rate = window.RecorderTranscriber.SAMPLE_RATE;
+    const samples = new Float32Array(rate * 5);
+    samples.fill(0.03, rate, rate * 2);
+    samples.fill(1, rate * 4, rate * 4.02);
+    return window.RecorderTranscriber.transcribe(samples, 'en', () => {});
+  });
+  expect(result[0].time).toBe(1000);
+  expect(result[0].endTime).toBe(4020);
+});
+
 test('saves a finished transcription once', async ({ page }) => {
   await page.addInitScript(mockAudio, makeWav(10, [[2, 3], [6, 8]]).toString('base64'));
   await page.addInitScript(mockEngine);
@@ -579,4 +704,125 @@ test('keeps the right timestamp when one of two identical sentences is deleted',
   await page.locator('#editor').evaluate((editor) => { editor.focus(); editor.setSelectionRange(0, 7); });
   await page.keyboard.press('Delete');
   await expect(page.locator('.segment')).toHaveText(['00:05Hello.']);
+});
+
+test('warns while captured audio is pending or cannot be stored', async ({ page }) => {
+  await page.addInitScript(mockAudio, makeWav(1).toString('base64'));
+  await page.addInitScript(mockEngine);
+  await page.goto('/');
+  await page.evaluate(() => {
+    window.RecorderStorage.putClip = () => new Promise((resolve, reject) => { window.__rejectAudio = reject; });
+  });
+  await page.selectOption('#engine', 'whisper');
+  await page.click('#toggle');
+  await expect(page.locator('#status')).toHaveText('Recording…');
+  await page.click('#toggle');
+  await expect.poll(() => page.evaluate(() => Boolean(window.__rejectAudio))).toBe(true);
+  const warns = () => page.evaluate(() => !window.dispatchEvent(new Event('beforeunload', { cancelable: true })));
+  expect(await warns()).toBe(true);
+  await page.evaluate(() => window.__rejectAudio(new DOMException('Full', 'QuotaExceededError')));
+  await expect(page.locator('#restore-warning')).toBeVisible();
+  expect(await warns()).toBe(true);
+  await page.evaluate(() => window.dispatchEvent(new Event('resize')));
+  await expect(page.locator('#restore-warning')).toBeVisible();
+});
+
+test('warns before final recorder events and on failed media import', async ({ page }) => {
+  await page.addInitScript(mockAudio, makeWav(1).toString('base64'));
+  await page.addInitScript(mockEngine);
+  await page.goto('/');
+  await page.selectOption('#engine', 'whisper');
+  await page.click('#toggle');
+  await expect(page.locator('#status')).toHaveText('Recording…');
+  await page.evaluate(() => { window.__recorder.stop = function () { this.state = 'inactive'; }; });
+  await page.click('#toggle');
+  expect(await page.evaluate(() => !window.dispatchEvent(new Event('beforeunload', { cancelable: true })))).toBe(true);
+  await page.evaluate(() => {
+    window.__recorder.dispatchEvent(new Event('stop'));
+    window.RecorderStorage.putClip = () => Promise.reject(new Error('Full'));
+  });
+  await importFile(page, 'talk.wav', makeWav(1), 'audio/wav');
+  await expect(page.locator('#restore-warning')).toBeVisible();
+  await expect(page.locator('.clip audio')).toHaveCount(1);
+});
+
+test('failed restore makes missing audio available from memory', async ({ page }) => {
+  await page.goto('/');
+  const note = { id: 'n', text: 'Old', createdAt: 1, updatedAt: 1, clips: [savedClip] };
+  await importFile(page, 'backup.json', backupFile(note, savedAudio));
+  await page.locator('.note-item').click();
+  await page.evaluate(() => window.RecorderStorage.deleteClip('c'));
+  await page.reload();
+  await expect(page.locator('.clip')).toContainText('audio unavailable');
+  await page.evaluate(() => { window.RecorderStorage.putClip = () => Promise.reject(new Error('Full')); });
+  await importFile(page, 'backup.json', backupFile(note, savedAudio));
+  await expect(page.locator('#restore-warning')).toBeVisible();
+  await expect(page.locator('.clip audio')).toHaveCount(1);
+  await expect(page.locator('.clip a')).toHaveCount(1);
+});
+
+test('reports busy notes rather than claiming they are already restored', async ({ page }) => {
+  await page.addInitScript(mockAudio, makeWav(2).toString('base64'));
+  await page.addInitScript(mockEngine);
+  await page.goto('/');
+  await page.evaluate(() => { window.__engineHangs = true; });
+  await page.selectOption('#engine', 'whisper');
+  await page.click('#toggle');
+  await expect(page.locator('#status')).toHaveText('Recording…');
+  await page.click('#toggle');
+  await expect(page.locator('#transcribing')).toBeVisible();
+  const note = await page.evaluate(() => window.RecorderStorage.loadNotes()[0]);
+  await importFile(page, 'backup.json', backupFile({ ...note, text: 'Newer backup', updatedAt: Date.now() + 10000 }));
+  await expect(page.locator('#toast-message')).toContainText('1 note busy. Retry');
+  await page.click('#cancel-transcribing');
+});
+
+test('restores matching JSON segments after Markdown', async ({ page }) => {
+  await page.goto('/');
+  const note = { id: 'n', text: 'Hello.', createdAt: 1, updatedAt: 2,
+    segments: [{ start: 0, end: 6, time: 1000, endTime: 2000, recording: 'r' }] };
+  const markdown = await page.evaluate((n) => window.RecorderText.notesToMarkdown([n]), note);
+  await importFile(page, 'note.md', markdown);
+  await page.locator('.note-item').click();
+  await expect(page.locator('.segment')).toHaveCount(0);
+  await importFile(page, 'note.json', backupFile(note));
+  await expect(page.locator('.segment')).toHaveCount(1);
+});
+
+test('prevents a second backup while the first is running', async ({ page }) => {
+  await page.goto('/');
+  await page.fill('#editor', 'Note');
+  await page.evaluate(() => {
+    window.__backups = 0;
+    window.RecorderBackup.create = () => { window.__backups++; return new Promise((resolve) => { window.__finishBackup = resolve; }); };
+  });
+  await page.click('#backup');
+  await page.fill('#editor', 'Edited note');
+  await expect(page.locator('#backup')).toBeDisabled();
+  await page.evaluate(() => document.getElementById('backup').dispatchEvent(new MouseEvent('click')));
+  expect(await page.evaluate(() => window.__backups)).toBe(1);
+  await page.evaluate(() => window.__finishBackup({ files: [], missing: 0 }));
+  await expect(page.locator('#backup')).toBeEnabled();
+});
+
+test('restores segments on editor undo and redo and refreshes clip controls', async ({ page }) => {
+  await page.addInitScript(mockEngine);
+  await page.goto('/');
+  await page.selectOption('#engine', 'whisper');
+  const note = { id: 'n', text: 'Hello.', createdAt: 1, updatedAt: 1, clips: [savedClip],
+    segments: [{ start: 0, end: 6, time: 1000, endTime: 2000, recording: 'c' }] };
+  await importFile(page, 'note.json', backupFile(note, savedAudio));
+  await page.locator('.note-item').click();
+  await expect(page.getByRole('button', { name: /Transcribe audio/ })).toBeHidden();
+  await page.locator('#editor').focus();
+  await page.keyboard.press('ControlOrMeta+a');
+  await page.keyboard.press('Backspace');
+  await expect(page.locator('.segment')).toHaveCount(0);
+  await expect(page.getByRole('button', { name: /Transcribe audio/ })).toBeVisible();
+  await page.keyboard.press('ControlOrMeta+z');
+  await expect(page.locator('#editor')).toHaveValue('Hello.');
+  await expect(page.locator('.segment')).toHaveText(['00:01Hello.']);
+  await page.keyboard.press('ControlOrMeta+Shift+z');
+  await expect(page.locator('#editor')).toHaveValue('');
+  await expect(page.locator('.segment')).toHaveCount(0);
 });

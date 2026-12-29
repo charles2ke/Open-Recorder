@@ -94,3 +94,9 @@ test('removes generated timestamps from Markdown but not ones written in the not
   expect(markdown).toContain('[00:01] [00:09] is literal. [00:05] Call the bank.');
   expect(markdownToNotes(markdown, 'x.md')[0].text).toBe(text.trim());
 });
+
+test('uses marked Markdown headers as boundaries around embedded legacy headings', () => {
+  const text = 'Before\n\n---\n\n# Sample\n\n_1 word_\n\nhello';
+  const notes = [{ id: 'a', title: 'Outer', text, createdAt: 5, updatedAt: 6 }];
+  expect(markdownToNotes(notesToMarkdown(notes, () => 'Jan 1'), 'x.md')).toMatchObject(notes);
+});
