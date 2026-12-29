@@ -85,6 +85,7 @@
   let session = null;
   let liveInterim = '';
   let toast = null;
+  const waitingToasts = [];
   let renderedClipsKey = '';
   let clipUrls = [];
   let renderedSegmentsKey = '';
@@ -636,7 +637,10 @@
     if (!toast) return;
     clearTimeout(toast.timer);
     if (toastEl.matches(':hover, :focus-within')) return;
-    toast.timer = setTimeout(expireToast, toast.duration);
+    toast.timer = setTimeout(function () {
+      expireToast();
+      showWaitingToast();
+    }, toast.duration);
   }
 
   function closeToast() {
@@ -652,8 +656,17 @@
     if (expired && expired.onExpire) expired.onExpire();
   }
 
+  function showWaitingToast() {
+    if (!toast && waitingToasts.length) showToast.apply(null, waitingToasts.shift());
+  }
+
+  // Replacing an undo makes its deletion permanent, so only another undo may do that; other messages wait their turn.
   function showToast(message, options) {
     const opts = options || {};
+    if (toast && toast.onAction && opts.action !== 'Undo') {
+      waitingToasts.push([message, opts]);
+      return;
+    }
     expireToast();
     toastEl.hidden = false;
     toastMessageEl.textContent = message;
@@ -666,6 +679,7 @@
   toastActionBtn.addEventListener('click', function () {
     const active = closeToast();
     if (active && active.onAction) active.onAction();
+    showWaitingToast();
   });
   toastEl.addEventListener('mouseenter', function () { if (toast) clearTimeout(toast.timer); });
   toastEl.addEventListener('focusin', function () { if (toast) clearTimeout(toast.timer); });
@@ -875,6 +889,11 @@
       });
       recorder.addEventListener('stop', function () {
         stopTracks(stream);
+        // The recorder stops by itself when the microphone is disconnected or its permission is revoked.
+        if (session === active && active.engine === 'whisper') {
+          endSession();
+          setStatus('Recording stopped: the microphone is no longer available.');
+        }
         try {
           saveClip(active, capture, recorder.mimeType);
         } finally {
@@ -983,7 +1002,9 @@
       });
       if (!lines.length) showToast('No speech was found in the audio.');
     } catch (error) {
-      showToast(describeTranscriptionError(error));
+      const note = notes.get(noteId);
+      const kept = note && note.clips.some(function (clip) { return clip.id === clipId; });
+      if (kept) showToast(describeTranscriptionError(error));
     } finally {
       transcribing.delete(clipId);
       renderAll();
@@ -1435,8 +1456,17 @@
     if (!list.length) return;
     backupBtn.disabled = true;
     backup.create(list, settings.backupAudio ? loadClip : null).then(function (result) {
-      downloadFile(result.blob, 'recorder-backup-' + fileStamp() + '.json');
-      if (result.missing) showToast(T.pluralize(result.missing, 'audio clip') + ' couldn’t be read and is not in the backup.');
+      const name = 'recorder-backup-' + fileStamp();
+      const total = result.files.length;
+      result.files.forEach(function (file, index) {
+        downloadFile(file, name + (total > 1 ? '-part-' + (index + 1) + '-of-' + total : '') + '.json');
+      });
+      const messages = [];
+      if (total > 1) messages.push('The backup was split into ' + total + ' files. Import each of them to restore all audio.');
+      if (result.missing) {
+        messages.push('Not in the backup: ' + T.pluralize(result.missing, 'audio clip') + ' that couldn’t be read or is too large.');
+      }
+      if (messages.length) showToast(messages.join(' '));
     }).catch(function () {
       showToast('The backup couldn’t be made. Try again without audio.');
     }).then(renderNotesList);

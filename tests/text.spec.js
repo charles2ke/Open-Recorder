@@ -44,6 +44,10 @@ test('moves segments with edits and drops deleted ones', () => {
     .toEqual(['One.', 'Three.']);
   expect(shiftSegments(segments, 'One. Two.', ' Two.')).toHaveLength(1);
   expect(shiftSegments(segments, 'One. Two.', '')).toEqual([]);
+
+  const text = 'hello wonderful people and bar';
+  const spanning = shiftSegments([{ start: 0, end: 11 }, { start: 12, end: 19 }], 'hello world foo bar', text);
+  expect(spanning.map((s) => text.slice(s.start, s.end))).toEqual(['hello wonderful people and', ' bar']);
 });
 
 test('writes valid SRT cues and optional timestamps', () => {

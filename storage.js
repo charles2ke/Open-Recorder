@@ -52,9 +52,12 @@
     }
   }
 
+  // Larger numbers are not valid dates and would throw when shown.
+  const MAX_DATE = 8.64e15;
+
   function toNumber(value) {
     const number = Number(value);
-    return Number.isFinite(number) ? number : 0;
+    return Math.abs(number) <= MAX_DATE ? number : 0;
   }
 
   function normalizeClip(raw) {

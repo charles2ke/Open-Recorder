@@ -23,27 +23,38 @@
     return new Blob([bytes], { type: type });
   }
 
-  // Returns { blob, missing }: the backup file, and how many clips have no readable audio. `loadClip` resolves to a
-  // clip's audio or null; leave it out to back up notes only. The file is built in parts to keep memory use down.
+  // Returns { files, missing }: the backup, and how many clips could not be included. `loadClip` resolves to a clip's
+  // audio or null; leave it out to back up notes only. Browsers can't read very large text files back in, so audio is
+  // split over several files when needed. Each has all notes and can be imported by itself, in any order.
   async function create(notes, loadClip) {
-    const parts = ['{"format":' + JSON.stringify(FORMAT) + ',"version":' + VERSION +
-      ',"exportedAt":' + JSON.stringify(new Date().toISOString()) + ',"notes":' + JSON.stringify(notes) + ',"audio":{'];
-    let count = 0;
+    const header = '{"format":' + JSON.stringify(FORMAT) + ',"version":' + VERSION +
+      ',"exportedAt":' + JSON.stringify(new Date().toISOString()) + ',"notes":' + JSON.stringify(notes) + ',"audio":{';
+    const files = [];
+    let parts = [];
+    let size = header.length;
     let missing = 0;
+    const finishFile = function () {
+      files.push(new Blob([header].concat(parts, '}}'), { type: 'application/json' }));
+      parts = [];
+      size = header.length;
+    };
     for (const note of loadClip ? notes : []) {
       for (const clip of note.clips) {
         const blob = await loadClip(clip.id);
-        if (!blob) {
+        const length = blob ? Math.ceil(blob.size / 3) * 4 : 0;
+        if (!blob || header.length + length > api.maxFileSize) {
           missing++;
           continue;
         }
+        if (parts.length && size + length > api.maxFileSize) finishFile();
         const data = await toBase64(blob);
-        parts.push(new Blob([(count++ ? ',' : '') + JSON.stringify(clip.id) + ':{"type":' +
+        size += length;
+        parts.push(new Blob([(parts.length ? ',' : '') + JSON.stringify(clip.id) + ':{"type":' +
           JSON.stringify(blob.type || clip.mimeType) + ',"data":"' + data + '"}']));
       }
     }
-    parts.push('}}');
-    return { blob: new Blob(parts, { type: 'application/json' }), missing: missing };
+    finishFile();
+    return { files: files, missing: missing };
   }
 
   // Returns { notes, audio }, where audio maps clip ids to blobs. Throws if the text is not a backup.
@@ -60,5 +71,6 @@
     return { notes: data.notes.map(root.RecorderStorage.normalizeNote).filter(Boolean), audio: audio };
   }
 
-  root.RecorderBackup = { create: create, parse: parse };
+  const api = { create: create, parse: parse, maxFileSize: 400e6 };
+  root.RecorderBackup = api;
 })(window);

@@ -24,7 +24,7 @@ const mockAudio = (wav) => {
   const bytes = Uint8Array.from(atob(wav), (char) => char.charCodeAt(0));
   navigator.mediaDevices.getUserMedia = async () => ({ getTracks: () => [{ stop() {} }] });
   window.MediaRecorder = class extends EventTarget {
-    constructor() { super(); this.state = 'inactive'; this.mimeType = 'audio/wav'; }
+    constructor() { super(); window.__recorder = this; this.state = 'inactive'; this.mimeType = 'audio/wav'; }
     start() { this.state = 'recording'; }
     stop() {
       this.state = 'inactive';
@@ -400,4 +400,77 @@ test('fits a phone screen without scrolling sideways', async ({ page }) => {
   await page.click('#summarize');
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(360);
   await page.screenshot({ path: 'test-results/screenshots/mobile.png', fullPage: true });
+});
+
+test('splits backups that would be too large to import again', async ({ page }) => {
+  await page.goto('/');
+  const importParts = async (order) => {
+    const files = await page.evaluate(async () => {
+      const clip = (id) => ({ id, createdAt: 1, duration: 1000, mimeType: 'audio/wav', size: 900 });
+      const notes = [{ id: 'n', title: 'Long', text: 'Talk', createdAt: 1, updatedAt: 1, duration: 0, segments: [],
+        clips: [clip('one'), clip('two'), clip('huge')] }];
+      window.RecorderBackup.maxFileSize = 2000;
+      const result = await window.RecorderBackup.create(notes, async (id) =>
+        new Blob(['x'.repeat(id === 'huge' ? 3000 : 900)], { type: 'audio/wav' }));
+      if (result.missing !== 1) throw new Error('Expected one clip to be left out');
+      return Promise.all(result.files.map((file) => file.text()));
+    });
+    expect(files).toHaveLength(2);
+    for (const index of order) {
+      await importFile(page, 'part.json', files[index]);
+      await expect(page.locator('#toast-message')).toContainText(index === order[0] ? '1 note imported' : '1 updated');
+    }
+    await expect(page.locator('.note-item')).toHaveCount(1);
+    await expect(page.locator('.clip')).toHaveCount(2);
+    expect(await page.evaluate(() => window.RecorderStorage.listClipIds())).toEqual(['one', 'two']);
+  };
+  await importParts([0, 1]);
+  await clearSiteData(page);
+  await importParts([1, 0]);
+});
+
+test('an imported note with an impossible date does not break the list', async ({ page }) => {
+  await page.goto('/');
+  await page.fill('#editor', 'Good note');
+  await importFile(page, 'bad.json', JSON.stringify({
+    format: 'open-recorder-backup', version: 1, notes: [{ id: 'bad', text: 'Bad date', createdAt: 1e20, updatedAt: 1e20 }],
+  }));
+  await expect(page.locator('.note-item')).toHaveCount(2);
+  await page.reload();
+  await expect(page.locator('.note-item')).toHaveCount(2);
+});
+
+test('transcription messages never cut short the undo of a deletion', async ({ page }) => {
+  await page.addInitScript(mockAudio, makeWav(3, [[1, 2]]).toString('base64'));
+  await page.addInitScript(mockEngine);
+  await page.goto('/');
+  await page.evaluate(() => { window.__engineHangs = true; });
+  await page.selectOption('#engine', 'whisper');
+  await page.click('#toggle');
+  await expect(page.locator('#status')).toHaveText('Recording…');
+  await page.click('#toggle');
+  await expect(page.locator('#transcribing')).toContainText('50%');
+  await page.getByRole('button', { name: /^Delete audio/ }).click();
+  await page.click('#cancel-transcribing');
+  await expect(page.locator('#transcribing')).toBeHidden();
+  await importFile(page, 'broken.mp3', 'not audio', 'audio/mpeg');
+  await page.waitForTimeout(300);
+  await expect(page.locator('#toast-message')).toHaveText('Audio deleted.');
+  await page.click('#toast-action');
+  await expect(page.locator('.clip audio')).toHaveCount(1);
+  await expect(page.locator('#toast-message')).toContainText('“broken.mp3” couldn’t be read');
+  expect(await page.evaluate(() => window.RecorderStorage.listClipIds())).toHaveLength(1);
+});
+
+test('stops recording when the microphone is lost', async ({ page }) => {
+  await page.addInitScript(mockAudio, makeWav(3, [[1, 2]]).toString('base64'));
+  await page.addInitScript(mockEngine);
+  await page.goto('/');
+  await page.selectOption('#engine', 'whisper');
+  await page.click('#toggle');
+  await expect(page.locator('#status')).toHaveText('Recording…');
+  await page.evaluate(() => window.__recorder.stop());
+  await expect(page.locator('#status')).toContainText('microphone is no longer available');
+  await expect(page.locator('#toggle')).toHaveText('Start recording');
+  await expect(page.locator('#editor')).toHaveValue('First sentence. Second sentence.');
 });

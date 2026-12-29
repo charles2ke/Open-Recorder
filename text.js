@@ -172,9 +172,12 @@
     const oldEnd = oldText.length - suffix;
     const newEnd = newText.length - suffix;
     const delta = newText.length - oldText.length;
+    let position = 0;
     return segments.map(function (segment) {
-      const start = segment.start >= oldEnd ? segment.start + delta : Math.min(segment.start, newEnd);
+      // When an edit spans several segments, the first one gets the new text.
+      const start = Math.max(position, segment.start >= oldEnd ? segment.start + delta : Math.min(segment.start, newEnd));
       const end = segment.end <= prefix ? segment.end : segment.end >= oldEnd ? segment.end + delta : newEnd;
+      position = end;
       return Object.assign({}, segment, { start: start, end: end });
     }).filter(function (segment) {
       return newText.slice(segment.start, segment.end).trim();
@@ -222,7 +225,7 @@
       let end = Math.max(segment.endTime, segment.time + 500);
       if (next && next.time > segment.time) end = Math.min(end, next.time);
       // Blank lines and arrows have a special meaning in SRT.
-      const caption = text.slice(segment.start, segment.end).trim().replace(/\s*\n\s*/g, '\n').replace(/-->/g, '->');
+      const caption = text.slice(segment.start, segment.end).trim().replace(/\s*\n\s*/g, '\n').replaceAll('-->', '->');
       return (index + 1) + '\n' + formatSrtTime(segment.time) + ' --> ' + formatSrtTime(end) + '\n' + caption + '\n';
     }).join('\n');
   }
