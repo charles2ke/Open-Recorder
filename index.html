@@ -15,12 +15,18 @@
 
     <div id="unsupported" class="notice" hidden>
       Your browser does not support live speech recognition.
-      Please use a recent version of Chrome, Edge or Safari. You can still type and manage notes.
+      Use a recent version of Chrome, Edge or Safari, or choose <strong>On this device</strong> under Transcription.
+      You can still type and manage notes.
     </div>
 
     <div id="storage-warning" class="notice" hidden>
       This browser isn’t letting Recorder save notes. Copy or download anything you want to keep.
     </div>
+
+    <section id="privacy" class="privacy" aria-label="Privacy">
+      <p id="privacy-text"></p>
+      <button id="privacy-ok" type="button">Got it</button>
+    </section>
 
     <section class="controls" aria-label="Recording">
       <button id="toggle" type="button" class="record" aria-keyshortcuts="Control+Enter Meta+Enter">Start recording</button>
@@ -39,6 +45,26 @@
       </label>
       <span id="status" class="status" role="status" aria-live="polite">Idle</span>
       <span id="timer" class="timer" role="timer" aria-label="Recording time" hidden>0:00</span>
+    </section>
+
+    <section class="options" aria-label="Transcription">
+      <label class="lang">
+        Transcription
+        <select id="engine" autocomplete="off">
+          <option value="browser">Browser speech service (live)</option>
+          <option value="whisper">On this device (Whisper, after recording)</option>
+        </select>
+      </label>
+      <span id="transcribing" class="transcribing" hidden>
+        <span id="transcribing-text" role="status"></span>
+        <span id="transcribing-progress" aria-hidden="true"></span>
+        <button id="cancel-transcribing" type="button">Cancel</button>
+      </span>
+      <p id="engine-hint" class="hint" hidden>
+        Text appears after you stop recording. The first transcription downloads about 110&nbsp;MB, which the browser then
+        keeps. It is slower than the browser service, makes more mistakes with names, accents and less common languages,
+        and does not support voice commands.
+      </p>
     </section>
 
     <section id="options" class="options" aria-label="Options">
@@ -85,20 +111,49 @@
 
       <ul id="clips" class="clips" aria-label="Audio recordings" hidden></ul>
 
+      <details id="segments" class="segments" hidden>
+        <summary>Timestamps</summary>
+        <div id="segments-list"></div>
+      </details>
+
       <div class="actions">
         <button id="copy" type="button">Copy</button>
         <button id="download" type="button">Download .txt</button>
+        <button id="print" type="button">Print / PDF</button>
+        <button id="summarize" type="button">Summarize</button>
         <button id="clear" type="button">Clear</button>
         <button id="delete-note" type="button" class="danger">Delete note</button>
       </div>
+
+      <section id="summary" class="summary" aria-labelledby="summary-heading" tabindex="-1" hidden>
+        <div class="notes-header">
+          <h2 id="summary-heading">Automatic summary</h2>
+          <button id="close-summary" type="button">Close</button>
+        </div>
+        <p class="hint">Sentences picked from your note by simple rules on this device, not written by AI. It can miss
+          important points. Your transcript is unchanged, and the summary is not saved.</p>
+        <div id="summary-content"></div>
+      </section>
     </section>
 
     <section class="notes" aria-labelledby="notes-heading">
       <div class="notes-header">
         <h2 id="notes-heading">Saved notes <span id="notes-count" class="count"></span></h2>
-        <button id="export-all" type="button">Export all (.md)</button>
+        <div class="notes-actions">
+          <button id="import" type="button">Import…</button>
+          <button id="backup" type="button">Back up (.json)</button>
+          <button id="export-all" type="button">Export all (.md)</button>
+        </div>
+        <input id="import-file" type="file" accept=".json,.md,.markdown,audio/*,video/*" aria-label="File to import" hidden>
       </div>
+      <div class="options">
+        <label class="option"><input type="checkbox" id="backup-audio" autocomplete="off"> Include audio in backups</label>
+        <label class="option"><input type="checkbox" id="timestamps" autocomplete="off"> Add [mm:ss] timestamps to .txt and .md files</label>
+      </div>
+      <p class="hint">Import a backup, exported Markdown, or an audio or video file to transcribe on this device.</p>
+      <input id="search" class="search" type="search" aria-label="Search notes" placeholder="Search all notes" autocomplete="off">
       <p id="notes-empty" class="meta">Notes are saved in this browser automatically as you record or type.</p>
+      <p id="search-empty" class="meta" role="status" hidden>No notes match your search.</p>
       <ul id="notes-list" class="notes-list"></ul>
     </section>
   </main>
@@ -108,8 +163,12 @@
     <button id="toast-action" type="button" hidden>Undo</button>
   </div>
 
+  <article id="print-view" class="print-view"></article>
+
   <script src="text.js"></script>
   <script src="storage.js"></script>
+  <script src="backup.js"></script>
+  <script src="transcriber.js"></script>
   <script src="app.js"></script>
 </body>
 </html>
