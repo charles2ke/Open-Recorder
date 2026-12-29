@@ -391,3 +391,13 @@ test('prints only the open note', async ({ page }) => {
   await expect(page.locator('.app')).toBeHidden();
   await page.screenshot({ path: 'test-results/screenshots/print.png' });
 });
+
+test('fits a phone screen without scrolling sideways', async ({ page }) => {
+  await page.setViewportSize({ width: 360, height: 740 });
+  await page.goto('/');
+  await page.selectOption('#engine', 'whisper');
+  await page.fill('#editor', 'We need to buy seeds.');
+  await page.click('#summarize');
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(360);
+  await page.screenshot({ path: 'test-results/screenshots/mobile.png', fullPage: true });
+});
