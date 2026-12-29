@@ -2,7 +2,7 @@
 
 ## Local development
 
-Use Node.js 22.13 or newer (or 24 or newer) and npm. Install from the lockfile and start the
+Use Node.js 22.18 or newer in the 22.x line (or Node.js 24 or newer) and npm. Install from the lockfile and start the
 static development server:
 
 ```bash
