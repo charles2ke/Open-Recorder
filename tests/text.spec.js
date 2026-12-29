@@ -78,3 +78,19 @@ test('summarizes with sentences from the note', () => {
   expect(result.actions).toEqual(['We need to review the budget.']);
   for (const sentence of [...result.summary, ...result.keyPoints]) expect(text).toContain(sentence);
 });
+
+test('uses the edit position to tell repeated sentences apart', () => {
+  const segments = [{ start: 0, end: 6, time: 1000 }, { start: 7, end: 13, time: 5000 }];
+  expect(shiftSegments(segments, 'Hello. Hello.', 'Hello.', 0)).toEqual([{ start: 0, end: 6, time: 5000 }]);
+  expect(shiftSegments(segments, 'Hello. Hello.', 'Hello.', 6)).toEqual([{ start: 0, end: 6, time: 1000 }]);
+  // A position that doesn't fit the change is ignored.
+  expect(shiftSegments(segments, 'Hello. Hello.', 'Hello. Hello. Bye.', 0)).toEqual(segments);
+});
+
+test('removes generated timestamps from Markdown but not ones written in the note', () => {
+  const text = '  [00:09] is literal. Call the bank.';
+  const note = { id: 'a', title: 'T', text, segments: [{ start: 2, end: 21, time: 1000 }, { start: 22, end: 36, time: 5000 }] };
+  const markdown = notesToMarkdown([note], null, { timestamps: true });
+  expect(markdown).toContain('[00:01] [00:09] is literal. [00:05] Call the bank.');
+  expect(markdownToNotes(markdown, 'x.md')[0].text).toBe(text.trim());
+});

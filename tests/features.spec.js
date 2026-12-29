@@ -474,3 +474,109 @@ test('stops recording when the microphone is lost', async ({ page }) => {
   await expect(page.locator('#toggle')).toHaveText('Start recording');
   await expect(page.locator('#editor')).toHaveValue('First sentence. Second sentence.');
 });
+
+const backupFile = (note, audio = {}) => JSON.stringify({ format: 'open-recorder-backup', version: 1, notes: [note], audio });
+const savedClip = { id: 'c', mimeType: 'audio/wav', duration: 1000 };
+const savedAudio = { c: { type: 'audio/wav', data: makeWav(1).toString('base64') } };
+
+test('keeps warning when restored audio cannot be stored', async ({ page }) => {
+  await page.goto('/');
+  await page.evaluate(() => {
+    window.__put = window.RecorderStorage.putClip;
+    window.RecorderStorage.putClip = () => Promise.reject(new DOMException('Full', 'QuotaExceededError'));
+  });
+  const file = backupFile({ id: 'n', text: 'Talk', updatedAt: 1, clips: [savedClip] }, savedAudio);
+  await importFile(page, 'backup.json', file);
+  await expect(page.locator('#toast-message')).toContainText('1 note imported. Not all audio could be stored');
+  await expect(page.locator('#restore-warning')).toBeVisible();
+  await page.screenshot({ path: 'test-results/screenshots/incomplete-restore.png', fullPage: true });
+  await page.evaluate(() => { window.RecorderStorage.putClip = window.__put; });
+  await importFile(page, 'backup.json', file);
+  await expect(page.locator('#restore-warning')).toBeHidden();
+});
+
+test('adds audio from an older backup without replacing newer text, and shows it at once', async ({ page }) => {
+  await page.goto('/');
+  const note = { id: 'n', text: 'Old', createdAt: 1, updatedAt: 1, clips: [savedClip] };
+  await importFile(page, 'backup.json', backupFile(note, savedAudio));
+  await page.locator('.note-item').click();
+  await page.evaluate(() => window.RecorderStorage.deleteClip('c'));
+  await page.reload();
+  await expect(page.locator('.clip')).toContainText('audio unavailable');
+  await page.fill('#editor', 'Newer');
+  await importFile(page, 'backup.json', backupFile(note, savedAudio));
+  await expect(page.locator('#toast-message')).toContainText('1 updated');
+  await expect(page.locator('.clip audio')).toHaveCount(1);
+  await expect(page.locator('#editor')).toHaveValue('Newer');
+});
+
+test('shows an imported newer note before its audio is written and keeps its empty timestamps', async ({ page }) => {
+  await page.goto('/');
+  const segments = [{ start: 0, end: 3, time: 1000, endTime: 2000, recording: 'r' }];
+  await importFile(page, 'old.json', backupFile({ id: 'n', text: 'Old', createdAt: 1, updatedAt: 1, segments }));
+  await page.locator('.note-item').click();
+  await expect(page.locator('.segment')).toHaveCount(1);
+  await page.evaluate(() => { window.RecorderStorage.putClip = () => new Promise(() => {}); });
+  await importFile(page, 'new.json', backupFile(
+    { id: 'n', text: 'New', createdAt: 1, updatedAt: Date.now() + 1000, segments: [], clips: [savedClip] }, savedAudio));
+  await expect(page.locator('#editor')).toHaveValue('New');
+  await expect(page.locator('.segment')).toHaveCount(0);
+});
+
+test('does not switch engines from an import prompt while recording', async ({ page }) => {
+  await page.addInitScript(mockSpeech);
+  await page.goto('/');
+  await importFile(page, 'talk.wav', makeWav(1), 'audio/wav');
+  await page.click('#toggle');
+  await page.click('#toast-action');
+  await expect(page.locator('#toast-message')).toContainText('Stop recording');
+  await expect(page.locator('#engine')).toHaveValue('browser');
+  await expect(page.locator('#privacy-text')).not.toContainText('not uploaded');
+});
+
+test('cancelling covers audio being prepared and waiting requests', async ({ page }) => {
+  await page.addInitScript(mockEngine);
+  await page.goto('/');
+  const outcome = await page.evaluate(async () => {
+    const transcriber = window.RecorderTranscriber;
+    let ready;
+    const requests = [new Promise((resolve) => { ready = resolve; }), new Float32Array(16000)]
+      .map((audio) => transcriber.transcribe(audio, 'en', () => {}).then(() => 'done', (error) => error.stage));
+    transcriber.cancel();
+    const stages = await Promise.all(requests);
+    ready(new Float32Array(16000));
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    const started = Boolean(window.__engineRequest);
+    const next = await transcriber.transcribe(new Float32Array(16000), 'en', () => {});
+    return { stages, started, next: next.length };
+  });
+  expect(outcome).toEqual({ stages: ['cancelled', 'cancelled'], started: false, next: 2 });
+});
+
+test('saves a finished transcription once', async ({ page }) => {
+  await page.addInitScript(mockAudio, makeWav(10, [[2, 3], [6, 8]]).toString('base64'));
+  await page.addInitScript(mockEngine);
+  await page.goto('/');
+  await page.selectOption('#engine', 'whisper');
+  await page.evaluate(() => {
+    window.__saved = [];
+    const save = window.RecorderStorage.saveNote;
+    window.RecorderStorage.saveNote = (note) => { window.__saved.push(note.text); return save(note); };
+  });
+  await page.click('#toggle');
+  await expect(page.locator('#status')).toHaveText('Recording…');
+  await page.click('#toggle');
+  await expect(page.locator('#editor')).toHaveValue('First sentence. Second sentence.');
+  expect((await page.evaluate(() => window.__saved)).filter(Boolean)).toEqual(['First sentence. Second sentence.']);
+});
+
+test('keeps the right timestamp when one of two identical sentences is deleted', async ({ page }) => {
+  await page.goto('/');
+  const segment = (start, time) => ({ start, end: start + 6, time, endTime: time + 1000, recording: 'r' });
+  await importFile(page, 'twice.json', backupFile(
+    { id: 'n', text: 'Hello. Hello.', createdAt: 1, updatedAt: 1, segments: [segment(0, 1000), segment(7, 5000)] }));
+  await page.locator('.note-item').click();
+  await page.locator('#editor').evaluate((editor) => { editor.focus(); editor.setSelectionRange(0, 7); });
+  await page.keyboard.press('Delete');
+  await expect(page.locator('.segment')).toHaveText(['00:05Hello.']);
+});

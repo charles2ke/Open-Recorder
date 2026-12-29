@@ -163,12 +163,22 @@
   // `start` and `end` are positions in the note's text; `time` and `endTime` are milliseconds into the recording.
 
   // Moves segments along with an edit, so timestamps survive corrections. Segments whose text was removed are dropped.
-  function shiftSegments(segments, oldText, newText) {
+  // `editStart` picks the edited copy when repeated text makes the change ambiguous.
+  function shiftSegments(segments, oldText, newText, editStart) {
     const limit = Math.min(oldText.length, newText.length);
     let prefix = 0;
     while (prefix < limit && oldText[prefix] === newText[prefix]) prefix++;
     let suffix = 0;
     while (suffix < limit - prefix && oldText[oldText.length - 1 - suffix] === newText[newText.length - 1 - suffix]) suffix++;
+    if (editStart < prefix) {
+      let tail = 0;
+      while (tail < limit - editStart && oldText[oldText.length - 1 - tail] === newText[newText.length - 1 - tail]) tail++;
+      // Only if it explains the change just as well.
+      if (editStart + tail === prefix + suffix) {
+        prefix = editStart;
+        suffix = tail;
+      }
+    }
     const oldEnd = oldText.length - suffix;
     const newEnd = newText.length - suffix;
     const delta = newText.length - oldText.length;
@@ -201,14 +211,36 @@
     return text.length < 5 ? '0' + text : text;
   }
 
-  function textWithTimestamps(note) {
+  // Returns the text with timestamp markers, and where in it each marker was put.
+  function addTimestamps(note) {
     let out = '';
     let position = 0;
+    const stamps = [];
     (note.segments || []).forEach(function (segment) {
-      out += note.text.slice(position, segment.start) + '[' + formatTimestamp(segment.time) + '] ';
+      out += note.text.slice(position, segment.start);
+      stamps.push(out.length);
+      out += '[' + formatTimestamp(segment.time) + '] ';
       position = segment.start;
     });
-    return out + note.text.slice(position);
+    return { text: out + note.text.slice(position), stamps: stamps };
+  }
+
+  function textWithTimestamps(note) {
+    return addTimestamps(note).text;
+  }
+
+  // Removes the markers found at the recorded places, leaving timestamps that are part of the note itself.
+  function removeTimestamps(text, stamps) {
+    let out = '';
+    let position = 0;
+    (Array.isArray(stamps) ? stamps : []).forEach(function (stamp) {
+      if (!Number.isInteger(stamp) || stamp < position) return;
+      const marker = /^\[(\d+:)?\d\d:\d\d\]( |$)/.exec(text.slice(stamp));
+      if (!marker) return;
+      out += text.slice(position, stamp);
+      position = stamp + marker[0].length;
+    });
+    return out + text.slice(position);
   }
 
   function formatSrtTime(ms) {
@@ -233,7 +265,7 @@
   // ---- Markdown ----
 
   // The comment after a note's details is invisible when rendered and lets the note be imported again.
-  function markdownMarker(note) {
+  function markdownMarker(note, stamps) {
     const data = {
       id: note.id,
       untitled: !String(note.title || '').trim(),
@@ -241,6 +273,7 @@
       updatedAt: note.updatedAt,
       duration: note.duration,
     };
+    if (stamps.length) data.stamps = stamps;
     return '<!-- open-recorder ' + JSON.stringify(data).replace(/</g, '\\u003c').replace(/>/g, '\\u003e') + ' -->';
   }
 
@@ -253,8 +286,12 @@
       if (note.duration >= 1000) details.push(formatDuration(note.duration) + ' recorded');
       const clips = (note.clips || []).length;
       if (clips) details.push(pluralize(clips, 'audio clip') + ' (not included)');
-      return '# ' + noteTitle(note) + '\n\n_' + details.join(' · ') + '_\n' + markdownMarker(note) + '\n\n' +
-        (timestamps ? textWithTimestamps(note) : String(note.text || '')).trim() + '\n';
+      const body = timestamps ? addTimestamps(note) : { text: String(note.text || ''), stamps: [] };
+      // Marker positions are relative to the trimmed text.
+      const lead = body.text.length - body.text.trimStart().length;
+      const stamps = body.stamps.map(function (stamp) { return stamp - lead; });
+      return '# ' + noteTitle(note) + '\n\n_' + details.join(' · ') + '_\n' + markdownMarker(note, stamps) + '\n\n' +
+        body.text.trim() + '\n';
     }).join('\n---\n\n');
   }
 
@@ -295,7 +332,7 @@
       return Object.assign({}, data, {
         id: typeof data.id === 'string' && data.id ? data.id : 'md-' + hash(match[2] + '\n' + text),
         title: data.untitled ? '' : match[2].trim(),
-        text: text,
+        text: removeTimestamps(text, data.stamps),
       });
     });
   }

@@ -25,6 +25,7 @@
   const audioOption = document.getElementById('save-audio-option');
   const shortcutEl = document.getElementById('shortcut');
   const storageWarningEl = document.getElementById('storage-warning');
+  const restoreWarningEl = document.getElementById('restore-warning');
   const titleInput = document.getElementById('title');
   const newNoteBtn = document.getElementById('new-note');
   const transcriptEl = document.getElementById('transcript');
@@ -77,6 +78,8 @@
   // Audio recorded in this tab that has not been written to IndexedDB (yet).
   const sessionBlobs = new Map();
   const pendingAudioByNote = new Map();
+  // Ids of imported clips whose audio could not be stored.
+  const unrestored = new Set();
   const notes = new Map(store.loadNotes().map(function (note) { return [note.id, note]; }));
   let currentId = null;
   let recognition = null;
@@ -143,8 +146,9 @@
     return saved;
   }
 
-  function setText(note, text) {
-    note.segments = T.shiftSegments(note.segments, note.text, text);
+  // `editStart` is where the editor changed the text, if known.
+  function setText(note, text, editStart) {
+    note.segments = T.shiftSegments(note.segments, note.text, text, editStart);
     note.text = text;
   }
 
@@ -628,6 +632,7 @@
     transcribingEl.hidden = transcribing.size === 0;
     renderClips();
     renderTimer();
+    restoreWarningEl.hidden = !Array.from(unrestored).some(function (id) { return sessionBlobs.has(id); });
     renderNotesList();
   }
 
@@ -696,6 +701,13 @@
   function appendSpeech(noteId, transcript, options, timing) {
     const note = notes.get(noteId);
     if (!note) return '';
+    const addition = addSpeech(note, transcript, options, timing);
+    if (addition) touch(note);
+    return addition;
+  }
+
+  // Like appendSpeech, but leaves saving the note to the caller.
+  function addSpeech(note, transcript, options, timing) {
     const addition = T.speechSuffix(note.text, transcript, options);
     if (!addition) return '';
     const spoken = addition.trim();
@@ -708,7 +720,6 @@
     } else if (spoken && last && last.recording === timing.recording) {
       last.end = end;
     }
-    touch(note);
     return addition;
   }
 
@@ -960,12 +971,15 @@
     renderAll();
   }
 
+  // Resolves to whether the audio was stored. If not, it is only kept until the page is closed.
   function storeAudio(id, blob) {
     sessionBlobs.set(id, blob);
     return store.putClip(id, blob).then(function () {
       sessionBlobs.delete(id);
+      return true;
     }, function () {
       showToast('Audio couldn’t be stored in this browser. Download it before leaving the page.');
+      return false;
     });
   }
 
@@ -992,14 +1006,18 @@
     setTranscribingText('Preparing audio…');
     renderAll();
     try {
-      const samples = decoded || await loadClip(clipId).then(transcriber.decode);
-      const lines = await transcriber.transcribe(samples, language, function (progress) {
+      // Handed over before it is ready, so cancelling also covers the preparation.
+      const audio = decoded || loadClip(clipId).then(transcriber.decode);
+      const lines = await transcriber.transcribe(audio, language, function (progress) {
         if (progress.type === 'transcribing') setTranscribingText('Transcribing on this device…');
         else setTranscribingText('Downloading the on-device engine…', Math.floor(progress.loaded / progress.total * 100) + '%');
       });
-      lines.forEach(function (line) {
-        appendSpeech(noteId, line.text, {}, { time: line.time, endTime: line.endTime, recording: clipId });
+      const note = notes.get(noteId);
+      let added = false;
+      (note ? lines : []).forEach(function (line) {
+        if (addSpeech(note, line.text, {}, { time: line.time, endTime: line.endTime, recording: clipId })) added = true;
       });
+      if (added) touch(note);
       if (!lines.length) showToast('No speech was found in the audio.');
     } catch (error) {
       const note = notes.get(noteId);
@@ -1106,18 +1124,20 @@
   }
 
   // Adds notes that are not here yet. For notes that are, the most recently edited version wins, as between tabs,
-  // and audio is only ever added. Notes are saved before their audio, so other tabs don't remove it as unused.
-  async function importNotes(incoming, audio) {
+  // and audio is only ever added, even from older versions. Notes are saved before their audio, so other tabs don't
+  // remove it as unused. `textOnly` is for Markdown, which has no timestamps.
+  async function importNotes(incoming, audio, textOnly) {
     const stored = new Set(await store.listClipIds().catch(function () { return []; }));
     const counts = { added: 0, updated: 0, skipped: 0 };
     let firstAdded = null;
     let failed = false;
+    let audioFailed = false;
     for (const note of incoming) {
       const mine = notes.get(note.id);
       note.clips = note.clips.filter(function (clip) { return audio.has(clip.id) || stored.has(clip.id); });
       if (isEmpty(note)) continue;
       const known = mine && !isEmpty(mine);
-      if (known ? isBusy(note.id) || note.updatedAt < mine.updatedAt : /^md-/.test(note.id) && hasSameContent(note)) {
+      if (known ? isBusy(note.id) : /^md-/.test(note.id) && hasSameContent(note)) {
         counts.skipped++;
         continue;
       }
@@ -1133,7 +1153,7 @@
         }
         if (newer) {
           // Markdown has no timestamps to restore, so keep the ones that still fit.
-          if (!note.segments.length) note.segments = T.shiftSegments(mine.segments, mine.text, note.text);
+          if (textOnly) note.segments = T.shiftSegments(mine.segments, mine.text, note.text);
         } else {
           Object.assign(note, mine);
         }
@@ -1145,8 +1165,17 @@
       }
       notes.set(note.id, note);
       if (!persist(note)) failed = true;
+      // The editor must not keep the old text while audio is being written, or typing would bring it back.
+      if (note.id === currentId) renderNote();
       for (const clip of note.clips) {
-        if (audio.has(clip.id) && !stored.has(clip.id)) await storeAudio(clip.id, audio.get(clip.id));
+        if (!audio.has(clip.id) || stored.has(clip.id)) continue;
+        if (await storeAudio(clip.id, audio.get(clip.id))) {
+          // The clip may be shown as unavailable.
+          if (note.id === currentId) renderedClipsKey = '';
+        } else {
+          audioFailed = true;
+          unrestored.add(clip.id);
+        }
       }
     }
     if (firstAdded && !session && isEmpty(currentNote())) selectNote(firstAdded);
@@ -1158,7 +1187,9 @@
     const parts = [T.pluralize(counts.added, 'note') + ' imported'];
     if (counts.updated) parts.push(counts.updated + ' updated');
     if (counts.skipped) parts.push(counts.skipped + ' already here');
-    showToast(parts.join(', ') + '.');
+    let message = parts.join(', ') + '.';
+    if (audioFailed) message += ' Not all audio could be stored. Download it before leaving the page.';
+    showToast(message);
   }
 
   function importMedia(file, samples) {
@@ -1191,7 +1222,7 @@
     }
     if (/\.(md|markdown)$/i.test(file.name)) {
       const list = T.markdownToNotes(await file.text(), file.name).map(store.normalizeNote);
-      await importNotes(list, new Map());
+      await importNotes(list, new Map(), true);
       return;
     }
     if (!transcriber.isSupported()) {
@@ -1212,6 +1243,11 @@
     showToast('Files are transcribed on this device, which needs a one-time download of about 110 MB.', {
       action: 'Download and transcribe',
       onAction: function () {
+        // A recording that started meanwhile still sends audio to the browser's service.
+        if (session) {
+          showToast('Stop recording, then import the file again.');
+          return;
+        }
         setEngine('whisper');
         importMedia(file, samples);
       },
@@ -1318,9 +1354,14 @@
     toggleRecording();
   });
 
+  // Where the selection was before an edit. Repeated text alone doesn't show which copy was edited.
+  let selectionBeforeInput;
+  editorEl.addEventListener('beforeinput', function () { selectionBeforeInput = editorEl.selectionStart; });
+
   editorEl.addEventListener('input', function () {
     const note = currentNote();
-    setText(note, editorEl.value);
+    setText(note, editorEl.value, Math.min(selectionBeforeInput, editorEl.selectionStart));
+    selectionBeforeInput = undefined;
     touch(note);
     renderNote();
     refreshNoteInList(note);

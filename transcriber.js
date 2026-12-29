@@ -8,6 +8,8 @@
   let worker = null;
   let active = null;
   let queue = Promise.resolve();
+  // Cancels each unfinished request, whether it is being prepared, waiting or running.
+  const pending = new Set();
 
   function isSupported() {
     return Boolean(root.Worker && root.WebAssembly && root.OfflineAudioContext);
@@ -77,6 +79,10 @@
     worker = null;
   }
 
+  function failure(stage, message) {
+    return Object.assign(new Error(message), { stage: stage });
+  }
+
   function run(samples, language, onProgress) {
     return new Promise(function (resolve, reject) {
       const settle = function (callback, value) {
@@ -84,7 +90,7 @@
         callback(value);
       };
       const fail = function (stage, message) {
-        settle(reject, Object.assign(new Error(message), { stage: stage }));
+        settle(reject, failure(stage, message));
       };
       active = { cancel: function () { stopWorker(); fail('cancelled', 'Cancelled'); } };
       if (!worker) worker = new Worker('transcriber-worker.js', { type: 'module' });
@@ -101,8 +107,27 @@
   }
 
   // Resolves to [{ text, time, endTime }] with times in milliseconds. Requests are handled one at a time.
-  function transcribe(samples, language, onProgress) {
-    const result = queue.then(function () { return run(samples, language, onProgress); }).then(function (chunks) {
+  // `audio` is the samples, or a promise of them.
+  function transcribe(audio, language, onProgress) {
+    let cancelled = false;
+    let abort;
+    const aborted = new Promise(function (resolve, reject) {
+      abort = function () {
+        cancelled = true;
+        reject(failure('cancelled', 'Cancelled'));
+      };
+    });
+    pending.add(abort);
+    const source = Promise.resolve(audio);
+    // Failures are handled when the request's turn comes.
+    source.catch(function () {});
+    let samples;
+    const work = queue.then(function () { return source; }).then(function (ready) {
+      // Checked here so that a cancelled request never starts the engine.
+      if (cancelled) throw failure('cancelled', 'Cancelled');
+      samples = ready;
+      return run(samples, language, onProgress);
+    }).then(function (chunks) {
       const length = samples.length / SAMPLE_RATE;
       return chunks.filter(function (chunk) { return chunk.text.trim(); }).map(function (chunk) {
         const start = Math.min(Number(chunk.timestamp[0]) || 0, length);
@@ -112,11 +137,14 @@
         return { text: chunk.text.trim(), time: Math.round(range.start * 1000), endTime: Math.round(range.end * 1000) };
       });
     });
+    const result = Promise.race([work, aborted]).finally(function () { pending.delete(abort); });
     queue = result.catch(function () {});
     return result;
   }
 
   function cancel() {
+    pending.forEach(function (abort) { abort(); });
+    pending.clear();
     if (active) active.cancel();
   }
 
