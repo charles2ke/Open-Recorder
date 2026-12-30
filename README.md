@@ -1,4 +1,6 @@
 # recorder
+
+[![Sponsor](https://img.shields.io/badge/Sponsor-charles2ke-ea4aaa?logo=githubsponsors)](https://github.com/sponsors/charles2ke)
 Personal Thoughts Recorder
 
 Speak into your microphone and watch your words get transcribed live in the browser.
