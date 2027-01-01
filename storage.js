@@ -52,9 +52,12 @@
     }
   }
 
+  // Larger numbers are not valid dates and would throw when shown.
+  const MAX_DATE = 8.64e15;
+
   function toNumber(value) {
     const number = Number(value);
-    return Number.isFinite(number) ? number : 0;
+    return Math.abs(number) <= MAX_DATE ? number : 0;
   }
 
   function normalizeClip(raw) {
@@ -68,16 +71,39 @@
     };
   }
 
+  function normalizeSegments(raw, text) {
+    if (!Array.isArray(raw)) return [];
+    let position = 0;
+    return raw.filter(function (segment) {
+      const valid = segment && Number.isInteger(segment.start) && Number.isInteger(segment.end) &&
+        segment.start >= position && segment.end > segment.start && segment.end <= text.length;
+      if (valid) position = segment.end;
+      return valid;
+    }).map(function (segment) {
+      const time = Math.max(0, toNumber(segment.time));
+      return {
+        start: segment.start,
+        end: segment.end,
+        time: time,
+        endTime: Math.max(time, toNumber(segment.endTime)),
+        recording: typeof segment.recording === 'string' ? segment.recording : '',
+      };
+    });
+  }
+
   function normalizeNote(raw) {
     if (!raw || typeof raw !== 'object' || typeof raw.id !== 'string') return null;
+    const text = typeof raw.text === 'string' ? raw.text.replace(/\r\n?/g, '\n') : '';
     return {
       id: raw.id,
       title: typeof raw.title === 'string' ? raw.title : '',
-      text: typeof raw.text === 'string' ? raw.text.replace(/\r\n?/g, '\n') : '',
+      text: text,
       createdAt: toNumber(raw.createdAt),
       updatedAt: toNumber(raw.updatedAt),
       duration: toNumber(raw.duration),
       clips: Array.isArray(raw.clips) ? raw.clips.map(normalizeClip).filter(Boolean) : [],
+      // Links parts of the text to moments in a recording; `recording` is also the id of its clip, if audio was saved.
+      segments: normalizeSegments(raw.segments, text),
     };
   }
 
@@ -218,6 +244,7 @@
 
   root.RecorderStorage = {
     noteIdFromKey: noteIdFromKey,
+    normalizeNote: normalizeNote,
     loadNote: loadNote,
     loadNotes: loadNotes,
     saveNote: saveNote,
